@@ -386,6 +386,10 @@ export default function KmbBusPage() {
   activeBoundRef.current = activeBound;
   const stopNamesRef = useRef(stopNames);
   stopNamesRef.current = stopNames;
+  const companyRef = useRef<Company>(company);
+  companyRef.current = company;
+  // Bumped on every fetch so a slow GMB response can't overwrite a later CTB "no route".
+  const fetchGenRef = useRef(0);
 
   const activeVariant = useMemo(
     () => variants.find((v) => v.bound === activeBound) ?? null,
@@ -423,18 +427,22 @@ export default function KmbBusPage() {
 
   async function fetchAllForRoute(route: string, boundOverride?: Bound) {
     if (!route) return;
+    const gen = ++fetchGenRef.current;
+    const co = companyRef.current;
+    const stillCurrent = () => fetchGenRef.current === gen && companyRef.current === co;
     setLoading(true);
     setError(null);
     try {
       const bound: Bound = boundOverride || activeBoundRef.current;
       const r = encodeURIComponent(route);
 
-      if (company === "CTB") {
+      if (co === "CTB") {
         const [routeMeta, outStops, inStops] = await Promise.all([
           fetch(`${CTB_BASE}/route/CTB/${r}`).then((res) => res.json()).catch(() => null),
           fetch(`${CTB_BASE}/route-stop/CTB/${r}/outbound`).then((res) => res.json()).catch(() => null),
           fetch(`${CTB_BASE}/route-stop/CTB/${r}/inbound`).then((res) => res.json()).catch(() => null),
         ]);
+        if (!stillCurrent()) return;
         const meta = routeMeta?.data;
         const outList = Array.isArray(outStops?.data) ? outStops.data : [];
         const inList = Array.isArray(inStops?.data) ? inStops.data : [];
@@ -442,6 +450,7 @@ export default function KmbBusPage() {
           setVariants([]);
           setAllStopsByBound({ O: [], I: [] });
           setEtas([]);
+          setGmbRouteId(null);
           setError(dict.noRoute);
           return;
         }
@@ -488,6 +497,7 @@ export default function KmbBusPage() {
 
         const ids = Array.from(new Set((stopsByBound[nextBound] || []).map((s) => s.stop)));
         const allEta = await fetchCtbEtas(route, ids);
+        if (!stillCurrent()) return;
         setEtas(allEta.filter((e) => e.dir === nextBound));
 
         const missing = ids.filter((id) => !stopNamesRef.current[id]);
@@ -498,6 +508,7 @@ export default function KmbBusPage() {
               return json.data as StopInfo;
             }),
           );
+          if (!stillCurrent()) return;
           setStopNames((prev) => {
             const next = { ...prev };
             for (const s of fetched) if (s && s.stop) next[s.stop] = s;
@@ -508,7 +519,7 @@ export default function KmbBusPage() {
         return;
       }
 
-      if (company === "GMB") {
+      if (co === "GMB") {
         // Green minibus: /route/{region}/{code} may return several operators for the same number.
         const perRegion = await Promise.all(
           GMB_REGIONS.map((rg) =>
@@ -517,6 +528,7 @@ export default function KmbBusPage() {
               .catch(() => null),
           ),
         );
+        if (!stillCurrent()) return;
         const entries: {
           route_id: number;
           route_code: string;
@@ -556,6 +568,7 @@ export default function KmbBusPage() {
         const stopJson = await fetch(`${GMB_BASE}/route-stop/${entry.route_id}/${dirSeq}`)
           .then((res) => res.json())
           .catch(() => null);
+        if (!stillCurrent()) return;
         const gmbStops = Array.isArray(stopJson?.data?.route_stops) ? stopJson.data.route_stops : [];
         if (gmbStops.length === 0) {
           setAllStopsByBound({ O: [], I: [] });
@@ -607,6 +620,7 @@ export default function KmbBusPage() {
             })) as EtaEntry[];
           }),
         );
+        if (!stillCurrent()) return;
         setEtas(etaRows.flat());
         setLastUpdated(Date.now());
         return;
@@ -619,6 +633,7 @@ export default function KmbBusPage() {
         fetch(`${KMB_BASE}/route-stop/${r}/inbound/1`).then((res) => res.json()).catch(() => null),
         fetch(`${KMB_BASE}/route-eta/${r}/1`).then((res) => res.json()).catch(() => null),
       ]);
+      if (!stillCurrent()) return;
 
       const variantList: RouteVariant[] = [];
       for (const j of [outRoute, inRoute]) {
@@ -662,6 +677,7 @@ export default function KmbBusPage() {
             return json.data as StopInfo;
           })
         );
+        if (!stillCurrent()) return;
         setStopNames((prev) => {
           const next = { ...prev };
           for (const s of fetched) if (s && s.stop) next[s.stop] = s;
@@ -670,14 +686,21 @@ export default function KmbBusPage() {
       }
       setLastUpdated(Date.now());
     } catch (e) {
-      setError("Failed to load");
+      if (stillCurrent()) setError("Failed to load");
     } finally {
-      setLoading(false);
+      // Only the latest request owns the spinner — a stale GMB finish must not clear a newer CTB load.
+      if (stillCurrent()) setLoading(false);
     }
   }
 
   useEffect(() => {
     if (!searchedRoute) return;
+    // Drop previous company's stops immediately so a late refresh can't paint them as "current".
+    setVariants([]);
+    setAllStopsByBound({ O: [], I: [] });
+    setEtas([]);
+    setError(null);
+    if (company !== "GMB") setGmbRouteId(null);
     fetchAllForRoute(searchedRoute);
   }, [searchedRoute, company]);
 
@@ -688,9 +711,10 @@ export default function KmbBusPage() {
 
   useEffect(() => {
     if (!searchedRoute) return;
-    const id = setInterval(() => fetchAllForRoute(searchedRoute, activeBound), rate * 1000);
+    // company is a dependency so the timer is rebuilt with a fresh closure after a tab switch.
+    const id = setInterval(() => fetchAllForRoute(searchedRoute, activeBoundRef.current), rate * 1000);
     return () => clearInterval(id);
-  }, [searchedRoute, activeBound, rate]);
+  }, [searchedRoute, activeBound, rate, company]);
 
   function onSearch(e?: FormEvent) {
     e?.preventDefault();
