@@ -1229,22 +1229,24 @@ export default function KmbBusPage() {
 
             {activeVariant && (
               <div className="mb-4 rounded-2xl border border-amber-200 bg-amber-50 p-4 shadow-sm">
-                <div className="flex flex-wrap items-baseline gap-2">
-                  <span className="text-3xl font-black text-amber-700">{activeVariant.route}</span>
-                  <span
-                    className={`rounded-md px-1.5 py-0.5 text-xs font-bold ${
-                      company === "CTB"
-                        ? "bg-red-100 text-red-700"
-                        : company === "GMB"
-                        ? "bg-emerald-100 text-emerald-800"
-                        : "bg-amber-100 text-amber-900"
-                    }`}
-                  >
-                    {company === "CTB" ? dict.ctb : company === "GMB" ? dict.gmb : dict.kmb}
-                  </span>
-                  <span className="text-sm font-medium text-amber-900">
-                    {activeVariant.bound === "O" ? dict.outbound : dict.inbound}
-                  </span>
+                <div>
+                  <span className="block text-3xl font-black text-amber-700">{activeVariant.route}</span>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-1 text-xs">
+                    <span
+                      className={`inline-block rounded px-1.5 py-0.5 font-bold ${
+                        company === "CTB"
+                          ? "bg-red-100 text-red-700"
+                          : company === "GMB"
+                          ? "bg-emerald-100 text-emerald-800"
+                          : "bg-amber-100 text-amber-900"
+                      }`}
+                    >
+                      {company === "CTB" ? dict.ctb : company === "GMB" ? dict.gmb : dict.kmb}
+                    </span>
+                    <span className="font-semibold text-amber-900">
+                      {activeVariant.bound === "O" ? dict.outbound : dict.inbound}
+                    </span>
+                  </div>
                 </div>
                 <div className="mt-1 text-sm text-zinc-700">
                   <span className="font-semibold">{dict.origin}:</span>{" "}
@@ -1402,22 +1404,24 @@ export default function KmbBusPage() {
                         </div>
 
                         <div className="min-w-0">
-                          <div className="flex items-baseline gap-1.5">
-                            <span className="truncate text-2xl font-black leading-none text-zinc-900">{f.route}</span>
-                            <span
-                              className={`shrink-0 rounded px-1 py-0.5 text-[10px] font-bold leading-none ${
-                                (f.co || "KMB") === "CTB"
-                                  ? "bg-red-100 text-red-700"
-                                  : (f.co || "KMB") === "GMB"
-                                  ? "bg-emerald-100 text-emerald-800"
-                                  : "bg-amber-100 text-amber-800"
-                              }`}
-                            >
-                              {(f.co || "KMB") === "CTB" ? dict.ctb : (f.co || "KMB") === "GMB" ? dict.gmb : dict.kmb}
-                            </span>
-                            <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                              {f.bound === "O" ? dict.outbound : dict.inbound}
-                            </span>
+                          <div>
+                            <span className="block text-2xl font-black leading-none text-zinc-900">{f.route}</span>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px]">
+                              <span
+                                className={`inline-block rounded px-1 py-0.5 font-bold leading-none ${
+                                  (f.co || "KMB") === "CTB"
+                                    ? "bg-red-100 text-red-700"
+                                    : (f.co || "KMB") === "GMB"
+                                    ? "bg-emerald-100 text-emerald-800"
+                                    : "bg-amber-100 text-amber-800"
+                                }`}
+                              >
+                                {(f.co || "KMB") === "CTB" ? dict.ctb : (f.co || "KMB") === "GMB" ? dict.gmb : dict.kmb}
+                              </span>
+                              <span className="inline-block font-semibold uppercase tracking-wider text-zinc-500">
+                                {f.bound === "O" ? dict.outbound : dict.inbound}
+                              </span>
+                            </div>
                           </div>
                           <div className="mt-1 line-clamp-2 text-xs font-medium leading-tight text-zinc-700">{stopName}</div>
                         </div>
