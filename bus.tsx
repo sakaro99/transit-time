@@ -2,10 +2,15 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Bus, Cloud, Clock, Globe, Grid3x3, Plus, RefreshCw, Search, Star, Sun, X } from "lucide-react";
 
 const KMB_BASE = "https://data.etabus.gov.hk/v1/transport/kmb";
+const CTB_BASE = "https://rt.data.gov.hk/v2/transport/citybus";
+const GMB_BASE = "https://data.etagmb.gov.hk";
 const HKO_BASE = "https://data.weather.gov.hk/weatherAPI/opendata/weather.php";
 const LANG_KEY = "kmb_lang";
 const RATE_KEY = "kmb_refresh_rate";
 const ROUTE_KEY = "kmb_last_route";
+const CO_KEY = "transit_co";
+type Company = "KMB" | "CTB" | "GMB";
+const GMB_REGIONS = ["HKI", "KLN", "NT"] as const;
 const HKO_REFRESH_MS = 10 * 60 * 1000;
 
 // Minimal HKO icon → lucide icon + label mapping.
@@ -117,7 +122,10 @@ const t = {
   tc: {
     title: "到站時間",
     subtitle: "輸入路線查詢即時到站時間",
-    routePlaceholder: "輸入路線號碼 (例: 1, 1A, 74B)",
+    routePlaceholder: "輸入路線號碼 (例: 1, 1A, 5B)",
+    kmb: "九巴",
+    ctb: "城巴",
+    gmb: "綠van",
     search: "搜尋",
     refresh: "立即更新",
     seconds: "秒",
@@ -150,7 +158,10 @@ const t = {
   en: {
     title: "Transit Arrival",
     subtitle: "Enter a route to check real-time arrival times",
-    routePlaceholder: "Enter route number (e.g. 1, 1A, 74B)",
+    routePlaceholder: "Enter route number (e.g. 1, 1A, 5B)",
+    kmb: "KMB",
+    ctb: "Citybus",
+    gmb: "Van",
     search: "Search",
     refresh: "Refresh",
     seconds: "s",
@@ -184,9 +195,13 @@ const t = {
 
 interface Favourite {
   id: string;
+  co?: Company;
   route: string;
   bound: Bound;
   stopId: string;
+  /** Green minibus only: the operator route id and the stop_seq used by its ETA endpoint. */
+  gmbRouteId?: number;
+  seq?: number;
   stopNameTc?: string;
   stopNameEn?: string;
 }
@@ -282,6 +297,12 @@ export default function KmbBusPage() {
     if (typeof window === "undefined") return "";
     return window.localStorage.getItem(ROUTE_KEY) || "";
   });
+  const [company, setCompany] = useState<Company>(() => {
+    if (typeof window === "undefined") return "KMB";
+    const saved = window.localStorage.getItem(CO_KEY);
+    return saved === "CTB" || saved === "GMB" || saved === "KMB" ? saved : "KMB";
+  });
+  const [gmbRouteId, setGmbRouteId] = useState<number | null>(null);
 
   const [variants, setVariants] = useState<RouteVariant[]>([]);
   const [activeBound, setActiveBound] = useState<Bound>("O");
@@ -309,6 +330,7 @@ export default function KmbBusPage() {
   const [favPrev, setFavPrev] = useState<Record<string, { stopId: string; nameTc: string; nameEn: string; eta: EtaEntry | null }>>({});
   const [favLast, setFavLast] = useState<number | null>(null);
   const [focusStopId, setFocusStopId] = useState<string | null>(null);
+  const [headerOutOfView, setHeaderOutOfView] = useState(false);
 
   // Weather (HKO open data)
   const [weather, setWeather] = useState<WeatherSnapshot | null>(null);
@@ -319,6 +341,7 @@ export default function KmbBusPage() {
   useEffect(() => { window.localStorage.setItem(LANG_KEY, lang); }, [lang]);
   useEffect(() => { window.localStorage.setItem(RATE_KEY, String(rate)); }, [rate]);
   useEffect(() => { window.localStorage.setItem(ROUTE_KEY, searchedRoute); }, [searchedRoute]);
+  useEffect(() => { window.localStorage.setItem(CO_KEY, company); }, [company]);
   useEffect(() => { window.localStorage.setItem(VIEW_KEY, view); }, [view]);
   useEffect(() => { window.localStorage.setItem(FAVS_KEY, JSON.stringify(favs)); }, [favs]);
   useEffect(() => { if (toast) { const id = setTimeout(() => setToast(null), 1800); return () => clearTimeout(id); } }, [toast]);
@@ -363,6 +386,10 @@ export default function KmbBusPage() {
   activeBoundRef.current = activeBound;
   const stopNamesRef = useRef(stopNames);
   stopNamesRef.current = stopNames;
+  const companyRef = useRef<Company>(company);
+  companyRef.current = company;
+  // Bumped on every fetch so a slow GMB response can't overwrite a later CTB "no route".
+  const fetchGenRef = useRef(0);
 
   const activeVariant = useMemo(
     () => variants.find((v) => v.bound === activeBound) ?? null,
@@ -371,13 +398,234 @@ export default function KmbBusPage() {
 
   const routeStops = allStopsByBound[activeBound] || [];
 
+  async function fetchCtbEtas(route: string, stopIds: string[]): Promise<EtaEntry[]> {
+    const r = encodeURIComponent(route);
+    const chunks = await Promise.all(
+      stopIds.map(async (id) => {
+        const json = await fetch(`${CTB_BASE}/eta/CTB/${encodeURIComponent(id)}/${r}`)
+          .then((res) => res.json())
+          .catch(() => null);
+        const rows = json && Array.isArray(json.data) ? json.data : [];
+        return rows.map((e: Record<string, unknown>) => ({
+          route: String(e.route || route),
+          dir: (e.dir === "I" ? "I" : "O") as Bound,
+          service_type: 1,
+          seq: Number(e.seq) || 0,
+          stop: String(e.stop || id),
+          dest_tc: String(e.dest_tc || ""),
+          dest_en: String(e.dest_en || ""),
+          eta_seq: Number(e.eta_seq) || 0,
+          eta: (e.eta as string | null) ?? null,
+          rmk_tc: String(e.rmk_tc || ""),
+          rmk_en: String(e.rmk_en || ""),
+          data_timestamp: String(e.data_timestamp || ""),
+        })) as EtaEntry[];
+      }),
+    );
+    return chunks.flat();
+  }
+
   async function fetchAllForRoute(route: string, boundOverride?: Bound) {
     if (!route) return;
+    const gen = ++fetchGenRef.current;
+    const co = companyRef.current;
+    const stillCurrent = () => fetchGenRef.current === gen && companyRef.current === co;
     setLoading(true);
     setError(null);
     try {
       const bound: Bound = boundOverride || activeBoundRef.current;
       const r = encodeURIComponent(route);
+
+      if (co === "CTB") {
+        const [routeMeta, outStops, inStops] = await Promise.all([
+          fetch(`${CTB_BASE}/route/CTB/${r}`).then((res) => res.json()).catch(() => null),
+          fetch(`${CTB_BASE}/route-stop/CTB/${r}/outbound`).then((res) => res.json()).catch(() => null),
+          fetch(`${CTB_BASE}/route-stop/CTB/${r}/inbound`).then((res) => res.json()).catch(() => null),
+        ]);
+        if (!stillCurrent()) return;
+        const meta = routeMeta?.data;
+        const outList = Array.isArray(outStops?.data) ? outStops.data : [];
+        const inList = Array.isArray(inStops?.data) ? inStops.data : [];
+        if (!meta || (outList.length === 0 && inList.length === 0)) {
+          setVariants([]);
+          setAllStopsByBound({ O: [], I: [] });
+          setEtas([]);
+          setGmbRouteId(null);
+          setError(dict.noRoute);
+          return;
+        }
+        const variantList: RouteVariant[] = [];
+        if (outList.length) {
+          variantList.push({
+            route: meta.route || route,
+            bound: "O",
+            service_type: "1",
+            orig_tc: meta.orig_tc,
+            orig_en: meta.orig_en,
+            dest_tc: meta.dest_tc,
+            dest_en: meta.dest_en,
+          });
+        }
+        if (inList.length) {
+          variantList.push({
+            route: meta.route || route,
+            bound: "I",
+            service_type: "1",
+            orig_tc: meta.dest_tc,
+            orig_en: meta.dest_en,
+            dest_tc: meta.orig_tc,
+            dest_en: meta.orig_en,
+          });
+        }
+        setVariants(variantList);
+        const nextBound: Bound = variantList.find((v) => v.bound === bound) ? bound : variantList[0].bound;
+        if (nextBound !== bound) setActiveBound(nextBound);
+
+        const toStops = (rows: { route: string; dir: Bound; seq: number; stop: string }[], b: Bound): RouteStop[] =>
+          rows.map((s) => ({
+            route: s.route,
+            bound: (s.dir || b) as Bound,
+            service_type: "1",
+            seq: String(s.seq),
+            stop: s.stop,
+          }));
+        const stopsByBound: Record<Bound, RouteStop[]> = {
+          O: toStops(outList, "O"),
+          I: toStops(inList, "I"),
+        };
+        setAllStopsByBound(stopsByBound);
+
+        const ids = Array.from(new Set((stopsByBound[nextBound] || []).map((s) => s.stop)));
+        const allEta = await fetchCtbEtas(route, ids);
+        if (!stillCurrent()) return;
+        setEtas(allEta.filter((e) => e.dir === nextBound));
+
+        const missing = ids.filter((id) => !stopNamesRef.current[id]);
+        if (missing.length) {
+          const fetched = await Promise.all(
+            missing.map(async (id) => {
+              const json = await fetch(`${CTB_BASE}/stop/${encodeURIComponent(id)}`).then((res) => res.json());
+              return json.data as StopInfo;
+            }),
+          );
+          if (!stillCurrent()) return;
+          setStopNames((prev) => {
+            const next = { ...prev };
+            for (const s of fetched) if (s && s.stop) next[s.stop] = s;
+            return next;
+          });
+        }
+        setLastUpdated(Date.now());
+        return;
+      }
+
+      if (co === "GMB") {
+        // Green minibus: /route/{region}/{code} may return several operators for the same number.
+        const perRegion = await Promise.all(
+          GMB_REGIONS.map((rg) =>
+            fetch(`${GMB_BASE}/route/${rg}/${r}`)
+              .then((res) => (res.ok ? res.json() : null))
+              .catch(() => null),
+          ),
+        );
+        if (!stillCurrent()) return;
+        const entries: {
+          route_id: number;
+          route_code: string;
+          directions: {
+            route_seq: number;
+            orig_tc: string;
+            orig_en: string;
+            dest_tc: string;
+            dest_en: string;
+          }[];
+        }[] = perRegion.flatMap((j) => (j && Array.isArray(j.data) ? j.data : []));
+        const entry = entries.find((e) => e.directions && e.directions.length > 0);
+        if (!entry || !Array.isArray(entry.directions) || entry.directions.length === 0) {
+          setVariants([]);
+          setAllStopsByBound({ O: [], I: [] });
+          setEtas([]);
+          setGmbRouteId(null);
+          setError(dict.noRoute);
+          return;
+        }
+        setGmbRouteId(entry.route_id);
+
+        const variantList: RouteVariant[] = entry.directions.map((d) => ({
+          route: entry.route_code,
+          bound: (d.route_seq === 2 ? "I" : "O") as Bound,
+          service_type: String(d.route_seq),
+          orig_tc: d.orig_tc,
+          orig_en: d.orig_en,
+          dest_tc: d.dest_tc,
+          dest_en: d.dest_en,
+        }));
+        setVariants(variantList);
+        const nextBound: Bound = variantList.find((v) => v.bound === bound) ? bound : variantList[0].bound;
+        if (nextBound !== bound) setActiveBound(nextBound);
+
+        const dirSeq = nextBound === "I" ? 2 : 1;
+        const stopJson = await fetch(`${GMB_BASE}/route-stop/${entry.route_id}/${dirSeq}`)
+          .then((res) => res.json())
+          .catch(() => null);
+        if (!stillCurrent()) return;
+        const gmbStops = Array.isArray(stopJson?.data?.route_stops) ? stopJson.data.route_stops : [];
+        if (gmbStops.length === 0) {
+          setAllStopsByBound({ O: [], I: [] });
+          setEtas([]);
+          setError(dict.noService);
+          return;
+        }
+        const rows: RouteStop[] = gmbStops.map((s: { stop_seq: number; stop_id: number }) => ({
+          route: entry.route_code,
+          bound: nextBound,
+          service_type: String(dirSeq),
+          seq: String(s.stop_seq),
+          stop: String(s.stop_id),
+        }));
+        setAllStopsByBound((prev) => ({ ...prev, [nextBound]: rows }));
+
+        // Names come straight from route-stop, so no extra /stop lookups.
+        setStopNames((prev) => {
+          const next = { ...prev };
+          for (const s of gmbStops) {
+            next[String(s.stop_id)] = {
+              stop: String(s.stop_id),
+              name_tc: s.name_tc,
+              name_en: s.name_en,
+            } as StopInfo;
+          }
+          return next;
+        });
+
+        const etaRows = await Promise.all(
+          gmbStops.map(async (s: { stop_seq: number; stop_id: number }) => {
+            const j = await fetch(`${GMB_BASE}/eta/route-stop/${entry.route_id}/${dirSeq}/${s.stop_seq}`)
+              .then((res) => res.json())
+              .catch(() => null);
+            const list = Array.isArray(j?.data?.eta) ? j.data.eta : [];
+            return list.map((e: Record<string, unknown>) => ({
+              route: entry.route_code,
+              dir: nextBound,
+              service_type: dirSeq,
+              seq: s.stop_seq,
+              stop: String(s.stop_id),
+              dest_tc: "",
+              dest_en: "",
+              eta_seq: Number(e.eta_seq) || 0,
+              eta: (e.timestamp as string | null) ?? null,
+              rmk_tc: String(e.remarks_tc || ""),
+              rmk_en: String(e.remarks_en || ""),
+              data_timestamp: "",
+            })) as EtaEntry[];
+          }),
+        );
+        if (!stillCurrent()) return;
+        setEtas(etaRows.flat());
+        setLastUpdated(Date.now());
+        return;
+      }
+
       const [outRoute, inRoute, outStops, inStops, etaAll] = await Promise.all([
         fetch(`${KMB_BASE}/route/${r}/outbound/1`).then((res) => res.json()).catch(() => null),
         fetch(`${KMB_BASE}/route/${r}/inbound/1`).then((res) => res.json()).catch(() => null),
@@ -385,6 +633,7 @@ export default function KmbBusPage() {
         fetch(`${KMB_BASE}/route-stop/${r}/inbound/1`).then((res) => res.json()).catch(() => null),
         fetch(`${KMB_BASE}/route-eta/${r}/1`).then((res) => res.json()).catch(() => null),
       ]);
+      if (!stillCurrent()) return;
 
       const variantList: RouteVariant[] = [];
       for (const j of [outRoute, inRoute]) {
@@ -428,6 +677,7 @@ export default function KmbBusPage() {
             return json.data as StopInfo;
           })
         );
+        if (!stillCurrent()) return;
         setStopNames((prev) => {
           const next = { ...prev };
           for (const s of fetched) if (s && s.stop) next[s.stop] = s;
@@ -436,16 +686,23 @@ export default function KmbBusPage() {
       }
       setLastUpdated(Date.now());
     } catch (e) {
-      setError("Failed to load");
+      if (stillCurrent()) setError("Failed to load");
     } finally {
-      setLoading(false);
+      // Only the latest request owns the spinner — a stale GMB finish must not clear a newer CTB load.
+      if (stillCurrent()) setLoading(false);
     }
   }
 
   useEffect(() => {
     if (!searchedRoute) return;
+    // Drop previous company's stops immediately so a late refresh can't paint them as "current".
+    setVariants([]);
+    setAllStopsByBound({ O: [], I: [] });
+    setEtas([]);
+    setError(null);
+    if (company !== "GMB") setGmbRouteId(null);
     fetchAllForRoute(searchedRoute);
-  }, [searchedRoute]);
+  }, [searchedRoute, company]);
 
   useEffect(() => {
     if (!searchedRoute) return;
@@ -454,9 +711,10 @@ export default function KmbBusPage() {
 
   useEffect(() => {
     if (!searchedRoute) return;
-    const id = setInterval(() => fetchAllForRoute(searchedRoute, activeBound), rate * 1000);
+    // company is a dependency so the timer is rebuilt with a fresh closure after a tab switch.
+    const id = setInterval(() => fetchAllForRoute(searchedRoute, activeBoundRef.current), rate * 1000);
     return () => clearInterval(id);
-  }, [searchedRoute, activeBound, rate]);
+  }, [searchedRoute, activeBound, rate, company]);
 
   function onSearch(e?: FormEvent) {
     e?.preventDefault();
@@ -467,17 +725,20 @@ export default function KmbBusPage() {
 
   function isFav(stopId: string): Favourite | undefined {
     if (!activeVariant) return undefined;
-    return favs.find((f) => f.route === activeVariant.route && f.bound === activeBound && f.stopId === stopId);
+    return favs.find((f) => (f.co || "KMB") === company && f.route === activeVariant.route && f.bound === activeBound && f.stopId === stopId);
   }
   function addFav(stop: RouteStop) {
     if (!activeVariant) return;
     if (isFav(stop.stop)) { setToast(dict.alreadyFav); return; }
     const info = stopNames[stop.stop];
     setFavs((prev) => [{
-      id: `${activeVariant.route}-${activeBound}-${stop.stop}-${Date.now()}`,
+      id: `${company}-${activeVariant.route}-${activeBound}-${stop.stop}-${Date.now()}`,
+      co: company,
       route: activeVariant.route,
       bound: activeBound,
       stopId: stop.stop,
+      gmbRouteId: company === "GMB" && gmbRouteId != null ? gmbRouteId : undefined,
+      seq: company === "GMB" ? Number(stop.seq) : undefined,
       stopNameTc: info?.name_tc,
       stopNameEn: info?.name_en,
     }, ...prev]);
@@ -485,6 +746,7 @@ export default function KmbBusPage() {
   }
   function rmFav(id: string) { setFavs((prev) => prev.filter((f) => f.id !== id)); }
   function goSearchFromFav(f: Favourite) {
+    setCompany(f.co || "KMB");
     setRouteInput(f.route);
     setSearchedRoute(f.route);
     setActiveBound(f.bound);
@@ -508,16 +770,164 @@ export default function KmbBusPage() {
   async function refreshFavs() {
     if (favs.length === 0) { setFavEtas({}); setFavRouteMeta({}); setFavPrev({}); return; }
     const byRouteBound: Record<string, Favourite[]> = {};
-    for (const f of favs) (byRouteBound[`${f.route}:${f.bound}`] ||= []).push(f);
+    for (const f of favs) (byRouteBound[`${f.co || "KMB"}:${f.route}:${f.bound}`] ||= []).push(f);
     const ne: Record<string, EtaEntry[]> = {};
     const nm: Record<string, { orig: { tc: string; en: string }; dest: { tc: string; en: string } }> = {};
     const np: Record<string, { stopId: string; nameTc: string; nameEn: string; eta: EtaEntry | null }> = {};
     const newNames: Record<string, StopInfo> = {};
     for (const [key, list] of Object.entries(byRouteBound)) {
-      const [routeOnly, boundFromKey] = key.split(":") as [string, Bound];
+      const parts = key.split(":");
+      const co = (parts[0] === "CTB" ? "CTB" : parts[0] === "GMB" ? "GMB" : "KMB") as Company;
+      const routeOnly = parts[1];
+      const boundFromKey = parts[2] as Bound;
       const r = encodeURIComponent(routeOnly);
       const bb: Bound = boundFromKey || list[0].bound;
       const bp = bb === "O" ? "outbound" : "inbound";
+      if (co === "GMB") {
+        const dirSeq = bb === "I" ? 2 : 1;
+        const routeId = list.find((f) => f.gmbRouteId != null)?.gmbRouteId;
+        if (!routeId) continue;
+        const rsj = await fetch(`${GMB_BASE}/route-stop/${routeId}/${dirSeq}`)
+          .then((x) => x.json())
+          .catch(() => null);
+        const gmbStops: { stop_seq: number; stop_id: number; name_tc: string; name_en: string }[] =
+          Array.isArray(rsj?.data?.route_stops) ? rsj.data.route_stops : [];
+        if (gmbStops.length === 0) continue;
+        for (const s of gmbStops) {
+          newNames[String(s.stop_id)] = {
+            stop: String(s.stop_id),
+            name_tc: s.name_tc,
+            name_en: s.name_en,
+          } as StopInfo;
+        }
+        // Route meta from /route/{region}/{code}: directions[] carries orig/dest per route_seq.
+        // Region isn't stored on the favourite, so probe the three regions and match route_id.
+        let match: { directions?: { route_seq: number; orig_tc: string; orig_en: string; dest_tc: string; dest_en: string }[] } | undefined;
+        for (const rg of GMB_REGIONS) {
+          const metaRow = await fetch(`${GMB_BASE}/route/${rg}/${r}`)
+            .then((x) => (x.ok ? x.json() : null))
+            .catch(() => null);
+          const hit = (Array.isArray(metaRow?.data) ? metaRow.data : []).find(
+            (e: { route_id: number }) => e.route_id === routeId,
+          );
+          if (hit) { match = hit; break; }
+        }
+        const dirMeta = match?.directions?.find((d: { route_seq: number }) => d.route_seq === dirSeq);
+        if (dirMeta) {
+          nm[`${co}:${routeOnly}:${bb}`] = {
+            orig: { tc: dirMeta.orig_tc, en: dirMeta.orig_en },
+            dest: { tc: dirMeta.dest_tc, en: dirMeta.dest_en },
+          };
+        }
+        const seqToStop: Record<string, string> = {};
+        for (const s of gmbStops) seqToStop[String(s.stop_seq)] = String(s.stop_id);
+        const etasForBound = (
+          await Promise.all(
+            gmbStops.map(async (s) => {
+              const j = await fetch(`${GMB_BASE}/eta/route-stop/${routeId}/${dirSeq}/${s.stop_seq}`)
+                .then((x) => x.json())
+                .catch(() => null);
+              const list2 = Array.isArray(j?.data?.eta) ? j.data.eta : [];
+              return list2.map((e: Record<string, unknown>) => ({
+                route: routeOnly,
+                dir: bb,
+                service_type: dirSeq,
+                seq: s.stop_seq,
+                stop: String(s.stop_id),
+                dest_tc: "",
+                dest_en: "",
+                eta_seq: Number(e.eta_seq) || 0,
+                eta: (e.timestamp as string | null) ?? null,
+                rmk_tc: String(e.remarks_tc || ""),
+                rmk_en: String(e.remarks_en || ""),
+                data_timestamp: "",
+              })) as EtaEntry[];
+            }),
+          )
+        ).flat();
+        for (const f of list) {
+          ne[f.id] = etasForBound
+            .filter((e) => e.stop === f.stopId && e.eta)
+            .sort((a, b) => new Date(a.eta!).getTime() - new Date(b.eta!).getTime());
+        }
+        for (const f of list) {
+          const mySeq = f.seq ?? Number(
+            Object.entries(seqToStop).find(([, sid]) => sid === f.stopId)?.[0] ?? NaN,
+          );
+          if (!Number.isFinite(mySeq)) continue;
+          const prevSeq = Object.keys(seqToStop)
+            .map(Number)
+            .filter((s) => s < mySeq)
+            .sort((a, b) => b - a)[0];
+          if (prevSeq == null) continue;
+          const prevStopId = seqToStop[String(prevSeq)];
+          const prevInfo = stopNamesRef.current[prevStopId] || newNames[prevStopId];
+          const nextPrev = etasForBound
+            .filter((e) => e.stop === prevStopId && e.eta)
+            .sort((a, b) => new Date(a.eta!).getTime() - new Date(b.eta!).getTime())[0] || null;
+          np[f.id] = {
+            stopId: prevStopId,
+            nameTc: prevInfo?.name_tc || "",
+            nameEn: prevInfo?.name_en || "",
+            eta: nextPrev,
+          };
+        }
+        continue;
+      }
+      if (co === "CTB") {
+        const [rm, rsj] = await Promise.all([
+          fetch(`${CTB_BASE}/route/CTB/${r}`).then((x) => x.json()).catch(() => null),
+          fetch(`${CTB_BASE}/route-stop/CTB/${r}/${bp}`).then((x) => x.json()).catch(() => null),
+        ]);
+        if (rm?.data) {
+          const meta = rm.data;
+          nm[`${co}:${routeOnly}:${bb}`] = bb === "O"
+            ? { orig: { tc: meta.orig_tc, en: meta.orig_en }, dest: { tc: meta.dest_tc, en: meta.dest_en } }
+            : { orig: { tc: meta.dest_tc, en: meta.dest_en }, dest: { tc: meta.orig_tc, en: meta.orig_en } };
+        }
+        const stopsArr: RouteStop[] = (rsj?.data || []).map((s: { route: string; dir: Bound; seq: number; stop: string }) => ({
+          route: s.route, bound: s.dir, service_type: "1", seq: String(s.seq), stop: s.stop,
+        }));
+        const stopsForBound = stopsArr.filter((s) => s.bound === bb);
+        const ids = Array.from(new Set(list.map((f) => f.stopId)));
+        const etasForBound = (await fetchCtbEtas(routeOnly, ids)).filter((e) => e.dir === bb);
+        for (const f of list) {
+          ne[f.id] = etasForBound
+            .filter((e) => e.stop === f.stopId && e.eta)
+            .sort((a, b) => new Date(a.eta!).getTime() - new Date(b.eta!).getTime());
+        }
+        for (const f of list) {
+          const myStops = stopsForBound.filter((s) => s.stop === f.stopId);
+          const mySeq = Math.max(-Infinity, ...myStops.map((s) => Number(s.seq)));
+          if (!Number.isFinite(mySeq)) continue;
+          const candidates = stopsForBound
+            .map((s) => ({ stop: s.stop, seq: Number(s.seq) }))
+            .filter((s) => s.seq < mySeq)
+            .sort((a, b) => b.seq - a.seq);
+          const prevStopId = candidates[0]?.stop;
+          if (!prevStopId) continue;
+          const prevInfo = stopNamesRef.current[prevStopId] || newNames[prevStopId];
+          const nextPrev = etasForBound
+            .filter((e) => e.stop === prevStopId && e.eta)
+            .sort((a, b) => new Date(a.eta!).getTime() - new Date(b.eta!).getTime())[0] || null;
+          np[f.id] = {
+            stopId: prevStopId,
+            nameTc: prevInfo?.name_tc || "",
+            nameEn: prevInfo?.name_en || "",
+            eta: nextPrev,
+          };
+        }
+        const neededIds = [...list.map((f) => f.stopId), ...Object.values(np).map((p) => p.stopId)]
+          .filter((id) => id && !stopNamesRef.current[id] && !newNames[id]);
+        if (neededIds.length) {
+          const fetched = await Promise.all(neededIds.map(async (id) => {
+            const res = await fetch(`${CTB_BASE}/stop/${encodeURIComponent(id)}`);
+            return (await res.json()).data as StopInfo;
+          }));
+          for (const s of fetched) if (s && s.stop) newNames[s.stop] = s;
+        }
+        continue;
+      }
       const [rm, rsj, ea] = await Promise.all([
         fetch(`${KMB_BASE}/route/${r}/${bp}/1`).then((x) => x.json()).catch(() => null),
         fetch(`${KMB_BASE}/route-stop/${r}/${bp}/1`).then((x) => x.json()).catch(() => null),
@@ -586,14 +996,17 @@ export default function KmbBusPage() {
   const etasByStop = useMemo(() => {
     const map: Record<string, EtaEntry[]> = {};
     const seqToStop: Record<string, string> = {};
+    const knownStops = new Set<string>();
     for (const s of routeStops) {
       const key = String(s.seq);
-      if (s.stop) seqToStop[key] = s.stop;
+      if (s.stop) {
+        seqToStop[key] = s.stop;
+        knownStops.add(s.stop);
+      }
     }
     for (const e of etas) {
       if (!e.eta) continue;
-      const seqKey = String(e.seq);
-      const stopId = seqToStop[seqKey];
+      const stopId = e.stop && knownStops.has(e.stop) ? e.stop : seqToStop[String(e.seq)];
       if (!stopId) continue;
       (map[stopId] ||= []).push(e);
     }
@@ -737,6 +1150,21 @@ export default function KmbBusPage() {
         {view === "search" && (
           <div className="mb-4">
             <form onSubmit={onSearch} className="mb-4 flex gap-2 rounded-2xl border border-zinc-200 bg-white p-2 shadow-sm">
+              <div className="flex items-center gap-0.5 rounded-xl bg-zinc-100 p-0.5">
+                {(["KMB", "CTB", "GMB"] as Company[]).map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    onClick={() => setCompany(c)}
+                    className={`rounded-lg px-2.5 py-1.5 text-sm font-semibold transition ${
+                      company === c ? "bg-white text-zinc-900 shadow-sm" : "text-zinc-500 hover:text-zinc-700"
+                    }`}
+                    aria-pressed={company === c}
+                  >
+                    {c === "KMB" ? dict.kmb : c === "CTB" ? dict.ctb : dict.gmb}
+                  </button>
+                ))}
+              </div>
               <div className="flex flex-1 items-center gap-2 px-2">
                 <Search className="h-5 w-5 text-zinc-400" />
                 <input
@@ -801,11 +1229,24 @@ export default function KmbBusPage() {
 
             {activeVariant && (
               <div className="mb-4 rounded-2xl border border-amber-200 bg-amber-50 p-4 shadow-sm">
-                <div className="flex items-baseline gap-3">
-                  <span className="text-3xl font-black text-amber-700">{activeVariant.route}</span>
-                  <span className="text-sm font-medium text-amber-900">
-                    {activeVariant.bound === "O" ? dict.outbound : dict.inbound}
-                  </span>
+                <div>
+                  <span className="block text-3xl font-black text-amber-700">{activeVariant.route}</span>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-1 text-xs">
+                    <span
+                      className={`inline-block rounded px-1.5 py-0.5 font-bold ${
+                        company === "CTB"
+                          ? "bg-red-100 text-red-700"
+                          : company === "GMB"
+                          ? "bg-emerald-100 text-emerald-800"
+                          : "bg-amber-100 text-amber-900"
+                      }`}
+                    >
+                      {company === "CTB" ? dict.ctb : company === "GMB" ? dict.gmb : dict.kmb}
+                    </span>
+                    <span className="font-semibold text-amber-900">
+                      {activeVariant.bound === "O" ? dict.outbound : dict.inbound}
+                    </span>
+                  </div>
                 </div>
                 <div className="mt-1 text-sm text-zinc-700">
                   <span className="font-semibold">{dict.origin}:</span>{" "}
@@ -909,7 +1350,7 @@ export default function KmbBusPage() {
                 </div>
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
                   {favs.map((f) => {
-                    const meta = favRouteMeta[`${f.route}:${f.bound}`];
+                    const meta = favRouteMeta[`${f.co || "KMB"}:${f.route}:${f.bound}`];
                     const list = favEtas[f.id] || [];
                     const next = list[0];
                     const mins = next ? formatEtaMinutes(next.eta, tickNow) : null;
@@ -963,11 +1404,24 @@ export default function KmbBusPage() {
                         </div>
 
                         <div className="min-w-0">
-                          <div className="flex items-baseline gap-1.5">
-                            <span className="truncate text-2xl font-black leading-none text-zinc-900">{f.route}</span>
-                            <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                              {f.bound === "O" ? dict.outbound : dict.inbound}
-                            </span>
+                          <div>
+                            <span className="block text-2xl font-black leading-none text-zinc-900">{f.route}</span>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px]">
+                              <span
+                                className={`inline-block rounded px-1 py-0.5 font-bold leading-none ${
+                                  (f.co || "KMB") === "CTB"
+                                    ? "bg-red-100 text-red-700"
+                                    : (f.co || "KMB") === "GMB"
+                                    ? "bg-emerald-100 text-emerald-800"
+                                    : "bg-amber-100 text-amber-800"
+                                }`}
+                              >
+                                {(f.co || "KMB") === "CTB" ? dict.ctb : (f.co || "KMB") === "GMB" ? dict.gmb : dict.kmb}
+                              </span>
+                              <span className="inline-block font-semibold uppercase tracking-wider text-zinc-500">
+                                {f.bound === "O" ? dict.outbound : dict.inbound}
+                              </span>
+                            </div>
                           </div>
                           <div className="mt-1 line-clamp-2 text-xs font-medium leading-tight text-zinc-700">{stopName}</div>
                         </div>
@@ -1018,7 +1472,7 @@ export default function KmbBusPage() {
           <a href="https://data.gov.hk/en-data/dataset/hk-td-tis_21-etakmb" target="_blank" rel="noreferrer" className="underline hover:text-zinc-600">
             data.gov.hk
           </a>{" "}
-          · KMB/LWB ETA
+          · KMB/LWB ETA{company === "CTB" ? " · Citybus ETA" : company === "GMB" ? " · GMB ETA" : ""}
         </p>
       </div>
     </div>
