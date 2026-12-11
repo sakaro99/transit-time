@@ -478,6 +478,13 @@ export default function KmbBusPage() {
           });
         }
         setVariants(variantList);
+        // Multiple operators — do not auto-pick; let the user choose a specific origin→destination.
+        if (variantList.length > 1) {
+          setAllStopsByBound({ O: [], I: [] });
+          setEtas([]);
+          setError(null);
+          return;
+        }
         const nextBound: Bound = variantList.find((v) => v.bound === bound) ? bound : variantList[0].bound;
         if (nextBound !== bound) setActiveBound(nextBound);
 
@@ -540,8 +547,7 @@ export default function KmbBusPage() {
             dest_en: string;
           }[];
         }[] = perRegion.flatMap((j) => (j && Array.isArray(j.data) ? j.data : []));
-        const entry = entries.find((e) => e.directions && e.directions.length > 0);
-        if (!entry || !Array.isArray(entry.directions) || entry.directions.length === 0) {
+        if (entries.length === 0) {
           setVariants([]);
           setAllStopsByBound({ O: [], I: [] });
           setEtas([]);
@@ -549,6 +555,40 @@ export default function KmbBusPage() {
           setError(dict.noRoute);
           return;
         }
+        // Multiple operators for the same route number — let the user choose.
+        if (entries.length > 1) {
+          const variantList: RouteVariant[] = [];
+          entries.forEach((entry, idx) => {
+            (entry.directions || []).forEach((d) => {
+              variantList.push({
+                route: entry.route_code,
+                bound: (d.route_seq === 2 ? "I" : "O") as Bound,
+                service_type: `${entry.route_id}:${d.route_seq}`,
+                orig_tc: d.orig_tc,
+                orig_en: d.orig_en,
+                dest_tc: d.dest_tc,
+                dest_en: d.dest_en,
+              });
+            });
+          });
+          if (variantList.length === 0) {
+            setVariants([]);
+            setAllStopsByBound({ O: [], I: [] });
+            setEtas([]);
+            setGmbRouteId(null);
+            setError(dict.noRoute);
+            return;
+          }
+          setVariants(variantList);
+          // Do not auto-pick; wait for user to choose a specific origin→destination.
+          setAllStopsByBound({ O: [], I: [] });
+          setEtas([]);
+          setGmbRouteId(null);
+          setError(null);
+          return;
+        }
+        // Single operator — proceed as before.
+        const entry = entries[0];
         setGmbRouteId(entry.route_id);
 
         const variantList: RouteVariant[] = entry.directions.map((d) => ({
