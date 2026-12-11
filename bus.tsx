@@ -154,6 +154,7 @@ const t = {
     addedToFav: "已加入最愛",
     prevStop: "上一站",
     weatherErr: "暫時無法取得天氣資料",
+    pickRoute: "請選擇路線",
   },
   en: {
     title: "Transit Arrival",
@@ -190,6 +191,7 @@ const t = {
     addedToFav: "Added to favourites",
     prevStop: "Prev stop",
     weatherErr: "Weather data unavailable",
+    pickRoute: "Choose a route",
   },
 };
 
@@ -388,6 +390,8 @@ export default function KmbBusPage() {
   stopNamesRef.current = stopNames;
   const companyRef = useRef<Company>(company);
   companyRef.current = company;
+  const gmbRouteIdRef = useRef<number | null>(gmbRouteId);
+  gmbRouteIdRef.current = gmbRouteId;
   // Bumped on every fetch so a slow GMB response can't overwrite a later CTB "no route".
   const fetchGenRef = useRef(0);
 
@@ -395,6 +399,10 @@ export default function KmbBusPage() {
     () => variants.find((v) => v.bound === activeBound) ?? null,
     [variants, activeBound]
   );
+  const needsGmbPick =
+    company === "GMB" &&
+    gmbRouteId == null &&
+    variants.some((v) => String(v.service_type).includes(":"));
 
   const routeStops = allStopsByBound[activeBound] || [];
 
@@ -540,8 +548,14 @@ export default function KmbBusPage() {
             dest_en: string;
           }[];
         }[] = perRegion.flatMap((j) => (j && Array.isArray(j.data) ? j.data : []));
-        const entry = entries.find((e) => e.directions && e.directions.length > 0);
-        if (!entry || !Array.isArray(entry.directions) || entry.directions.length === 0) {
+        const byId = new Map<number, (typeof entries)[number]>();
+        for (const e of entries) {
+          if (e && e.route_id != null && !byId.has(e.route_id)) byId.set(e.route_id, e);
+        }
+        const uniqueEntries = Array.from(byId.values()).filter(
+          (e) => Array.isArray(e.directions) && e.directions.length > 0,
+        );
+        if (uniqueEntries.length === 0) {
           setVariants([]);
           setAllStopsByBound({ O: [], I: [] });
           setEtas([]);
@@ -549,7 +563,35 @@ export default function KmbBusPage() {
           setError(dict.noRoute);
           return;
         }
+        const preferredId = gmbRouteIdRef.current;
+        const entry =
+          (preferredId != null ? uniqueEntries.find((e) => e.route_id === preferredId) : undefined) ??
+          (uniqueEntries.length === 1 ? uniqueEntries[0] : undefined);
+        if (!entry) {
+          // Same number, several operators — list orig → dest and wait for a pick.
+          const variantList: RouteVariant[] = [];
+          uniqueEntries.forEach((row) => {
+            (row.directions || []).forEach((d) => {
+              variantList.push({
+                route: row.route_code,
+                bound: (d.route_seq === 2 ? "I" : "O") as Bound,
+                service_type: `${row.route_id}:${d.route_seq}`,
+                orig_tc: d.orig_tc,
+                orig_en: d.orig_en,
+                dest_tc: d.dest_tc,
+                dest_en: d.dest_en,
+              });
+            });
+          });
+          setVariants(variantList);
+          setAllStopsByBound({ O: [], I: [] });
+          setEtas([]);
+          setGmbRouteId(null);
+          setError(null);
+          return;
+        }
         setGmbRouteId(entry.route_id);
+        gmbRouteIdRef.current = entry.route_id;
 
         const variantList: RouteVariant[] = entry.directions.map((d) => ({
           route: entry.route_code,
@@ -720,7 +762,22 @@ export default function KmbBusPage() {
     e?.preventDefault();
     const v = routeInput.trim().toUpperCase();
     if (!v) return;
+    gmbRouteIdRef.current = null;
+    setGmbRouteId(null);
+    if (v === searchedRoute) {
+      fetchAllForRoute(v);
+      return;
+    }
     setSearchedRoute(v);
+  }
+
+  function pickGmbVariant(v: RouteVariant) {
+    const id = Number(String(v.service_type).split(":")[0]);
+    if (!Number.isFinite(id)) return;
+    gmbRouteIdRef.current = id;
+    setGmbRouteId(id);
+    setActiveBound(v.bound);
+    fetchAllForRoute(searchedRoute, v.bound);
   }
 
   function isFav(stopId: string): Favourite | undefined {
@@ -746,6 +803,9 @@ export default function KmbBusPage() {
   }
   function rmFav(id: string) { setFavs((prev) => prev.filter((f) => f.id !== id)); }
   function goSearchFromFav(f: Favourite) {
+    const rid = f.co === "GMB" ? (f.gmbRouteId ?? null) : null;
+    gmbRouteIdRef.current = rid;
+    setGmbRouteId(rid);
     setCompany(f.co || "KMB");
     setRouteInput(f.route);
     setSearchedRoute(f.route);
@@ -1186,7 +1246,7 @@ export default function KmbBusPage() {
 
             {searchedRoute && (
               <div className="mb-4 flex flex-wrap items-center gap-3">
-                {variants.length > 1 && (
+                {variants.length > 1 && !needsGmbPick && (
                   <div className="flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white p-1 shadow-sm">
                     {variants.map((v) => (
                       <button
@@ -1227,7 +1287,32 @@ export default function KmbBusPage() {
               </div>
             )}
 
-            {activeVariant && (
+            {needsGmbPick && (
+              <div className="mb-4 overflow-hidden rounded-2xl border border-emerald-200 bg-white shadow-sm">
+                <div className="border-b border-emerald-100 bg-emerald-50 px-4 py-2 text-sm font-semibold text-emerald-900">
+                  {dict.pickRoute}
+                </div>
+                <ul className="divide-y divide-zinc-100">
+                  {variants.map((v) => (
+                    <li key={v.service_type}>
+                      <button
+                        type="button"
+                        onClick={() => pickGmbVariant(v)}
+                        className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-emerald-50"
+                      >
+                        <span className="min-w-0 text-sm font-medium text-zinc-900">
+                          {lang === "tc" ? v.orig_tc : v.orig_en}
+                          <span className="mx-2 text-zinc-400">→</span>
+                          {lang === "tc" ? v.dest_tc : v.dest_en}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {activeVariant && !needsGmbPick && (
               <div className="mb-4 rounded-2xl border border-amber-200 bg-amber-50 p-4 shadow-sm">
                 <div>
                   <span className="block text-3xl font-black text-amber-700">{activeVariant.route}</span>
